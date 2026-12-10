@@ -95,14 +95,25 @@ fn combined_loss(model: &TinyGpt, examples: &[TrainingExample]) -> CandleResult<
     total / examples.len() as f64
 }
 
-fn first_response_probability(model: &TinyGpt, example: &TrainingExample) -> CandleResult<f32> {
-    let logits = model
-        .forward(&example.inputs)?
-        .i((0, example.response_start))?;
+fn response_probabilities(model: &TinyGpt, example: &TrainingExample) -> CandleResult<Vec<f32>> {
+    // Each response logit is evaluated with the preceding desired tokens supplied.
+    let logits = model.forward(&example.inputs)?.narrow(
+        1,
+        example.response_start,
+        example.desired_response.len(),
+    )?;
     let probabilities = ops::softmax(&logits, D::Minus1)?;
-    probabilities
-        .i(example.desired_response[0].value() as usize)?
-        .to_scalar::<f32>()
+
+    example
+        .desired_response
+        .iter()
+        .enumerate()
+        .map(|(position, token)| {
+            probabilities
+                .i((0, position, token.value() as usize))?
+                .to_scalar::<f32>()
+        })
+        .collect()
 }
 
 fn generate_response(model: &TinyGpt, example: &TrainingExample) -> AnyResult<Vec<TokenId>> {
@@ -190,7 +201,7 @@ fn main() -> AnyResult<()> {
 
     let probabilities_before = examples
         .iter()
-        .map(|example| first_response_probability(&model, example))
+        .map(|example| response_probabilities(&model, example))
         .collect::<CandleResult<Vec<_>>>()?;
     let initial_loss = combined_loss(&model, &examples)?.to_scalar::<f32>()?;
 
@@ -203,11 +214,19 @@ fn main() -> AnyResult<()> {
     let final_loss = combined_loss(&model, &examples)?.to_scalar::<f32>()?;
     println!("response loss: {initial_loss:.6} -> {final_loss:.6}");
 
-    for (example, probability_before) in examples.iter().zip(probabilities_before) {
-        let probability_after = first_response_probability(&model, example)?;
+    for (example, probabilities_before) in examples.iter().zip(probabilities_before) {
+        let probabilities_after = response_probabilities(&model, example)?;
         let generated = generate_response(&model, example)?;
         println!("{}:", example.name);
-        println!("  first-token probability: {probability_before:.6} -> {probability_after:.6}");
+        println!("  token probabilities (before -> after):");
+        for ((token, before), after) in example
+            .desired_response
+            .iter()
+            .zip(probabilities_before)
+            .zip(probabilities_after)
+        {
+            println!("    {} {before:.6} -> {after:.6}", token.token());
+        }
         println!("  desired:   {}", display_tokens(&example.desired_response));
         println!("  generated: {}", display_tokens(&generated));
         assert_eq!(generated, example.desired_response);

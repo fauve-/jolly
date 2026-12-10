@@ -154,8 +154,13 @@ fn main() -> AnyResult<()> {
     println!("device: {device:?}");
     let hold = TrainingExample::new(
         "initial board",
-        DecisionSnapshot::movement(&GameState::initial(), Power::Red)?,
-        TypedResponse::Movement(vec![Order::Hold { at: Location::B5 }]),
+        DecisionSnapshot::movement(
+            &GameState::empty(Phase::Spring, 1)
+                .with_unit(Location::C3, Power::Red)
+                .with_unit(Location::A1, Power::Green),
+            Power::Red,
+        )?,
+        TypedResponse::Movement(vec![Order::Hold { at: Location::C3 }]),
         &device,
     )?;
     let move_from_c3 = TrainingExample::new(

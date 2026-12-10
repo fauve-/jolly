@@ -1,68 +1,176 @@
 mod model;
 
+use std::error::Error;
+
 use candle_core::{D, DType, Device, IndexOp, Result as CandleResult, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap, loss, ops};
-use game_engine::{GameState, Location, Order, Power};
+use game_engine::{GameState, Location, Order, Phase, Power};
 use model::{Config, TinyGpt};
 use protocol::{
-    DecisionSnapshot, Decoder, ResponseBudget, TOKEN_COUNT, Token, TypedResponse, encode_response,
+    DecisionSnapshot, Decoder, ResponseBudget, TOKEN_COUNT, TokenId, TypedResponse,
+    encode_observation, encode_response,
 };
 
 const LEARNING_RATE: f64 = 0.01;
-const TRAINING_STEPS: usize = 200;
+const TRAINING_STEPS: usize = 300;
+const RESPONSE_BUDGET: usize = 16;
 
-fn next_token_loss(model: &TinyGpt, inputs: &Tensor, targets: &Tensor) -> CandleResult<Tensor> {
-    let logits = model.forward(inputs)?;
-    let (batch, time, vocab_size) = logits.dims3()?;
+type AnyResult<T> = std::result::Result<T, Box<dyn Error>>;
+
+struct TrainingExample {
+    name: &'static str,
+    snapshot: DecisionSnapshot,
+    observation: Vec<TokenId>,
+    desired_response: Vec<TokenId>,
+    inputs: Tensor,
+    targets: Tensor,
+    response_start: usize,
+}
+
+impl TrainingExample {
+    fn new(
+        name: &'static str,
+        snapshot: DecisionSnapshot,
+        response: TypedResponse,
+        device: &Device,
+    ) -> AnyResult<Self> {
+        let observation = encode_observation(&snapshot)?;
+        let desired_response = encode_response(&snapshot, &response)?;
+
+        // Verify the demonstration follows the same constraints used at generation time.
+        let mut decoder = Decoder::new(&snapshot, ResponseBudget::new(RESPONSE_BUDGET))?;
+        for token in &desired_response {
+            decoder.push(*token)?;
+        }
+        assert!(decoder.is_terminal());
+
+        let mut sequence = observation.clone();
+        sequence.extend_from_slice(&desired_response);
+        let input_values = sequence[..sequence.len() - 1]
+            .iter()
+            .map(|token| token.value() as u32)
+            .collect::<Vec<_>>();
+        let target_values = sequence[1..]
+            .iter()
+            .map(|token| token.value() as u32)
+            .collect::<Vec<_>>();
+        let inputs = Tensor::from_vec(input_values, (1, sequence.len() - 1), device)?;
+        let targets = Tensor::from_vec(target_values, (1, sequence.len() - 1), device)?;
+
+        // The final observation token predicts the first response token.
+        let response_start = observation.len() - 1;
+        assert_eq!(response_start + desired_response.len(), inputs.dim(1)?);
+
+        Ok(Self {
+            name,
+            snapshot,
+            observation,
+            desired_response,
+            inputs,
+            targets,
+            response_start,
+        })
+    }
+}
+
+fn response_loss(model: &TinyGpt, example: &TrainingExample) -> CandleResult<Tensor> {
+    let logits = model.forward(&example.inputs)?;
+    let response_logits =
+        logits.narrow(1, example.response_start, example.desired_response.len())?;
+    let targets =
+        example
+            .targets
+            .narrow(1, example.response_start, example.desired_response.len())?;
     loss::cross_entropy(
-        &logits.reshape((batch * time, vocab_size))?,
+        &response_logits.reshape((example.desired_response.len(), TOKEN_COUNT))?,
         &targets.flatten_all()?,
     )
 }
 
-fn target_probability(
-    model: &TinyGpt,
-    inputs: &Tensor,
-    position: usize,
-    target: Token,
-) -> CandleResult<f32> {
-    let logits = model.forward(inputs)?.i((0, position))?;
+fn combined_loss(model: &TinyGpt, examples: &[TrainingExample]) -> CandleResult<Tensor> {
+    let mut total = response_loss(model, &examples[0])?;
+    for example in &examples[1..] {
+        total = (total + response_loss(model, example)?)?;
+    }
+    total / examples.len() as f64
+}
+
+fn first_response_probability(model: &TinyGpt, example: &TrainingExample) -> CandleResult<f32> {
+    let logits = model
+        .forward(&example.inputs)?
+        .i((0, example.response_start))?;
     let probabilities = ops::softmax(&logits, D::Minus1)?;
     probabilities
-        .i(target.id().value() as usize)?
+        .i(example.desired_response[0].value() as usize)?
         .to_scalar::<f32>()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn generate_response(model: &TinyGpt, example: &TrainingExample) -> AnyResult<Vec<TokenId>> {
+    let mut context = example.observation.clone();
+    let mut decoder = Decoder::new(&example.snapshot, ResponseBudget::new(RESPONSE_BUDGET))?;
+
+    while !decoder.is_terminal() {
+        let values = context
+            .iter()
+            .map(|token| token.value() as u32)
+            .collect::<Vec<_>>();
+        let input = Tensor::from_vec(values, (1, context.len()), example.inputs.device())?;
+        let logits = model
+            .forward(&input)?
+            .i((0, context.len() - 1))?
+            .to_vec1::<f32>()?;
+        let next = decoder
+            .valid_next_tokens()
+            .tokens()
+            .max_by(|left, right| {
+                logits[left.id().value() as usize].total_cmp(&logits[right.id().value() as usize])
+            })
+            .expect("a nonterminal decoder must have a legal continuation");
+
+        decoder.push(next.id())?;
+        context.push(next.id());
+    }
+
+    let generated = decoder.prefix().to_vec();
+    decoder.finish()?;
+    Ok(generated)
+}
+
+fn display_tokens(tokens: &[TokenId]) -> String {
+    tokens
+        .iter()
+        .map(|token| token.token().to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn main() -> AnyResult<()> {
+    // Keep CPU builds lightweight; `--features cuda` selects the first CUDA device.
+    #[cfg(feature = "cuda")]
+    let device = Device::new_cuda(0)?;
+    #[cfg(not(feature = "cuda"))]
     let device = Device::Cpu;
 
-    // Build one canonical, legal response: B5 HOLD END.
-    let snapshot = DecisionSnapshot::movement(&GameState::initial(), Power::Red)?;
-    let response = TypedResponse::Movement(vec![Order::Hold { at: Location::B5 }]);
-    let encoded = encode_response(&snapshot, &response)?;
-    assert_eq!(
-        encoded,
-        vec![Token::B5.id(), Token::Hold.id(), Token::End.id()]
-    );
-
-    // Replay the response through the constrained decoder before training on it.
-    let mut decoder = Decoder::new(&snapshot, ResponseBudget::new(encoded.len()))?;
-    for token in &encoded {
-        decoder.push(*token)?;
-    }
-    assert!(decoder.is_terminal());
-
-    // Shift the response by one token to create next-token inputs and targets.
-    let input_values = encoded[..encoded.len() - 1]
-        .iter()
-        .map(|token| token.value() as u32)
-        .collect::<Vec<_>>();
-    let target_values = encoded[1..]
-        .iter()
-        .map(|token| token.value() as u32)
-        .collect::<Vec<_>>();
-    let inputs = Tensor::from_vec(input_values, (1, encoded.len() - 1), &device)?;
-    let targets = Tensor::from_vec(target_values, (1, encoded.len() - 1), &device)?;
+    println!("device: {device:?}");
+    let hold = TrainingExample::new(
+        "initial board",
+        DecisionSnapshot::movement(&GameState::initial(), Power::Red)?,
+        TypedResponse::Movement(vec![Order::Hold { at: Location::B5 }]),
+        &device,
+    )?;
+    let move_from_c3 = TrainingExample::new(
+        "red army at C3",
+        DecisionSnapshot::movement(
+            &GameState::empty(Phase::Spring, 1).with_unit(Location::C3, Power::Red),
+            Power::Red,
+        )?,
+        TypedResponse::Movement(vec![Order::Move {
+            from: Location::C3,
+            to: Location::C4,
+        }]),
+        &device,
+    )?;
+    let examples = [hold, move_from_c3];
 
     let variables = VarMap::new();
     let builder = VarBuilder::from_varmap(&variables, DType::F32, &device);
@@ -75,23 +183,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let probability_before = target_probability(&model, &inputs, 0, Token::Hold)?;
-    let initial_loss = next_token_loss(&model, &inputs, &targets)?.to_scalar::<f32>()?;
+    let probabilities_before = examples
+        .iter()
+        .map(|example| first_response_probability(&model, example))
+        .collect::<CandleResult<Vec<_>>>()?;
+    let initial_loss = combined_loss(&model, &examples)?.to_scalar::<f32>()?;
 
     for _ in 0..TRAINING_STEPS {
-        let loss = next_token_loss(&model, &inputs, &targets)?;
+        let loss = combined_loss(&model, &examples)?;
         let gradients = loss.backward()?;
         optimizer.step(&gradients)?;
     }
 
-    let probability_after = target_probability(&model, &inputs, 0, Token::Hold)?;
-    let final_loss = next_token_loss(&model, &inputs, &targets)?.to_scalar::<f32>()?;
+    let final_loss = combined_loss(&model, &examples)?.to_scalar::<f32>()?;
+    println!("response loss: {initial_loss:.6} -> {final_loss:.6}");
 
-    println!("training sequence: B5 HOLD END");
-    println!("HOLD probability before: {probability_before:.6}");
-    println!("HOLD probability after:  {probability_after:.6}");
-    println!("loss before:             {initial_loss:.6}");
-    println!("loss after:              {final_loss:.6}");
+    for (example, probability_before) in examples.iter().zip(probabilities_before) {
+        let probability_after = first_response_probability(&model, example)?;
+        let generated = generate_response(&model, example)?;
+        println!("{}:", example.name);
+        println!("  first-token probability: {probability_before:.6} -> {probability_after:.6}");
+        println!("  desired:   {}", display_tokens(&example.desired_response));
+        println!("  generated: {}", display_tokens(&generated));
+        assert_eq!(generated, example.desired_response);
+    }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use candle_core::{Device, IndexOp, Result};
+    use game_engine::{GameState, Location, Order, Power};
+    use protocol::{DecisionSnapshot, Token, TypedResponse};
+
+    use super::TrainingExample;
+
+    #[test]
+    fn response_loss_includes_the_first_response_token() -> Result<()> {
+        let device = Device::Cpu;
+        let example = TrainingExample::new(
+            "test",
+            DecisionSnapshot::movement(&GameState::initial(), Power::Red).unwrap(),
+            TypedResponse::Movement(vec![Order::Hold { at: Location::B5 }]),
+            &device,
+        )
+        .unwrap();
+
+        let input = example
+            .inputs
+            .i((0, example.response_start))?
+            .to_scalar::<u32>()?;
+        let target = example
+            .targets
+            .i((0, example.response_start))?
+            .to_scalar::<u32>()?;
+        assert_eq!(input, Token::Orders.id().value() as u32);
+        assert_eq!(target, Token::B5.id().value() as u32);
+        Ok(())
+    }
 }
